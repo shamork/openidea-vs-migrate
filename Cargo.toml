@@ -1,0 +1,20 @@
+[package]
+name = "vs-migrate"
+version = "0.2.4"
+edition = "2024"
+publish = false
+license = "MIT"
+repository = "https://github.com/shamork/openidea-vs-migrate"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea.git", tag = "v0.1.60" }
+roxmltree = "0.20"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

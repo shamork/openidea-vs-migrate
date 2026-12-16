@@ -1,0 +1,56 @@
+id = "shamork.vs-migrate"
+name = "Visual Studio Project Migration"
+version = "0.2.4"
+description = "对 .csproj 或 .sln/.slnx 中全部或选定的 C# 项目，单独或同时迁移 SDK 格式和 NuGet 包引用，保留目标框架。"
+authors = ["shamork"]
+homepage = "https://github.com/shamork/openidea-vs-migrate"
+license = "MIT"
+categories = ["tools"]
+engines.openidea = "^1.23"
+wasm = "dist/plugin.wasm"
+
+[capabilities]
+required = ["project.read", "project.write"]
+
+[capabilities.reasons]
+"project.read" = "读取解决方案、所选项目文件及其同目录的 packages.config，生成差异。"
+"project.write" = "仅在确认后备份并修改所选 .csproj，不运行外部程序。"
+
+[[contributes.commands]]
+id = "migrate-sdk"
+title = "VS 迁移：旧式 .csproj → SDK 风格"
+category = "VS Migration"
+
+[[contributes.commands]]
+id = "migrate-packages"
+title = "VS 迁移：packages.config → PackageReference"
+category = "VS Migration"
+
+[[contributes.commands]]
+id = "migrate-both"
+title = "VS 迁移：同时迁移项目格式和 NuGet（SDK + PackageReference）"
+category = "VS Migration"
+
+[[contributes.menus]]
+menu = "tools"
+command = "migrate-both"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "migrate-both"
+
+[[contributes.menus]]
+menu = "tools"
+command = "migrate-sdk"
+
+[[contributes.menus]]
+menu = "tools"
+command = "migrate-packages"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "migrate-sdk"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "migrate-packages"
