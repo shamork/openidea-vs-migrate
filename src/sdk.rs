@@ -224,6 +224,79 @@ pub fn convert(source: &str) -> Result<String, String> {
     crate::rewrite(source, edits)
 }
 
+#[derive(Default)]
+pub(super) struct Repairs {
+    pub rulesets: usize,
+    pub http: usize,
+}
+
+// Keep VS rule discovery and project-local copies; the standalone SDK ships no VS rulesets.
+pub(super) fn repair(source: &str, fixes: &mut Repairs) -> Result<Option<String>, String> {
+    let doc = Document::parse(source).map_err(|e| e.to_string())?;
+    let root = doc.root_element();
+    if root.attribute("Sdk") != Some("Microsoft.NET.Sdk") {
+        return Ok(None);
+    }
+    let mut frameworks = root
+        .children()
+        .filter(|g| g.has_tag_name("PropertyGroup"))
+        .flat_map(|g| g.children())
+        .filter(|p| matches!(p.tag_name().name(), "TargetFramework" | "TargetFrameworks"));
+    let Some(tfm) = frameworks.next() else {
+        return Ok(None);
+    };
+    if frameworks.next().is_some()
+        || !tfm.has_tag_name("TargetFramework")
+        || tfm.has_attribute("Condition")
+        || tfm.parent_element().unwrap().has_attribute("Condition")
+    {
+        return Ok(None);
+    }
+    let framework_http = matches!(
+        tfm.text().unwrap_or_default().trim(),
+        "net45"
+            | "net451"
+            | "net452"
+            | "net46"
+            | "net461"
+            | "net462"
+            | "net47"
+            | "net471"
+            | "net472"
+            | "net48"
+            | "net481"
+    ) && !root.descendants().any(|n| {
+        n.has_tag_name("PackageReference")
+            && n.attribute("Include")
+                .is_some_and(|v| v.eq_ignore_ascii_case("System.Net.Http"))
+    });
+    let mut edits = Vec::new();
+    for group in root.children().filter(Node::is_element) {
+        for item in group.children().filter(Node::is_element) {
+            if group.has_tag_name("PropertyGroup")
+                && item.has_tag_name("CodeAnalysisRuleSet")
+                && item.attributes().len() == 0
+                && item.text().is_some_and(|v| v.trim() == "AllRules.ruleset")
+            {
+                fixes.rulesets += 1;
+                let start = item.range().start + source[item.range()].find('>').unwrap();
+                edits.push((start..start, r#" Condition="'$(MSBuildRuntimeType)' != 'Core' Or Exists('AllRules.ruleset') Or '$(CodeAnalysisRuleSetDirectories)' != ''""#.into()));
+            }
+            if framework_http && group.has_tag_name("ItemGroup") && item.has_tag_name("Reference")
+                && item.attributes().len()==1 && !item.children().any(|n|n.is_element())
+                && let Some(attr)=item.attribute_node("Include")
+                && attr.value().eq_ignore_ascii_case("System.Net.Http, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL") {
+                fixes.http += 1;
+                edits.push((attr.range_value(),"System.Net.Http".into()));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    crate::rewrite(source, edits).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::convert;

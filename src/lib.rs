@@ -63,6 +63,7 @@ fn saved(project: &Project, path: &str) -> Result<String, Error> {
 }
 
 struct Change {
+    repairs: sdk::Repairs,
     action: &'static str,
     imports: String,
     removes_team_test: bool,
@@ -120,21 +121,35 @@ impl Change {
                 )));
             }
         }
-        let Some(converted) = converted else {
+        let mut repairs = sdk::Repairs::default();
+        let repair = if id != "migrate-packages"
+            && (xml.contains("AllRules.ruleset") || xml.contains("System.Net.Http,"))
+        {
+            sdk::repair(converted.as_deref().unwrap_or(xml), &mut repairs)?
+        } else {
+            None
+        };
+        let repair_only = repair.is_some() && converted.is_none();
+        let sdk_updated = sdk_change || repair.is_some();
+        let Some(converted) = repair.or(converted) else {
             return Ok(None);
         };
-        let backup = format!("{path}.{id}.bak");
+        let suffix = if repair_only { "repair-sdk" } else { id };
+        let backup = format!("{path}.{suffix}.bak");
         if project.exists(&backup)? {
             return Err(Error::Invalid(format!("备份已存在，请先移走：{backup}")));
         }
         let imports = imports::notes(root, sdk_change, package_change);
         Ok(Some(Self {
+            repairs,
             imports,
             removes_team_test: sdk_change
                 && root
                     .children()
                     .any(|n| imports::classify(n) == imports::Import::TeamTest),
-            action: if sdk_change && package_change {
+            action: if repair_only {
+                "修复 SDK 引用与规则集"
+            } else if sdk_updated && package_change {
                 "SDK + NuGet"
             } else if sdk_change {
                 "仅 SDK"
@@ -162,6 +177,20 @@ impl Change {
     }
 }
 
+fn backup_names(changes: &[Change], id: &str) -> String {
+    let repairs = changes
+        .iter()
+        .filter(|c| c.backup.ends_with(".repair-sdk.bak"))
+        .count();
+    if repairs == changes.len() {
+        "*.csproj.repair-sdk.bak".into()
+    } else if repairs == 0 {
+        format!("*.csproj.{id}.bak")
+    } else {
+        format!("*.csproj.{id}.bak、*.csproj.repair-sdk.bak")
+    }
+}
+
 fn summary(changes: &[Change], blocked: &[String], unchanged: usize, id: &str) -> String {
     use std::fmt::Write;
     let mut text = format!(
@@ -176,7 +205,7 @@ fn summary(changes: &[Change], blocked: &[String], unchanged: usize, id: &str) -
             let _ = write!(text, "\n• {}", c.backup);
         }
     }
-    for action in ["SDK + NuGet", "仅 SDK", "仅 NuGet"] {
+    for action in ["SDK + NuGet", "仅 SDK", "仅 NuGet", "修复 SDK 引用与规则集"] {
         let mut files = changes.iter().filter(|c| c.action == action);
         let Some(first) = files.next() else { continue };
         let _ = write!(text, "\n\n{action}\n• {}", first.path);
@@ -197,8 +226,11 @@ fn summary(changes: &[Change], blocked: &[String], unchanged: usize, id: &str) -
             let _ = write!(text, "\n另有 {} 个，详见差异预览", blocked.len() - 2);
         }
     }
-    let _ = write!(text, "\n\n💾 同目录备份：*.csproj.{id}.bak");
-    if changes.iter().any(|c| c.action != "仅 SDK") {
+    let _ = write!(text, "\n\n💾 同目录备份：{}", backup_names(changes, id));
+    if changes
+        .iter()
+        .any(|c| matches!(c.action, "仅 NuGet" | "SDK + NuGet"))
+    {
         text.push_str(
             "\n保留 packages.config 和 NuGet.Config。\n请核对包安装脚本、原生库和构建依赖。",
         );
@@ -263,6 +295,40 @@ fn preview(changes: &[Change], title: &str, skipped: &[String]) -> Result<(), Er
     host::open_diff(&diff, Some("migration.txt"))
 }
 
+fn notify_repairs(written: &[Change]) {
+    use std::fmt::Write;
+    let report = |title: &str, explanation: &str, count: fn(&sdk::Repairs) -> usize| {
+        let mut body = String::new();
+        for c in written {
+            let n = count(&c.repairs);
+            if n == 0 {
+                continue;
+            }
+            if body.is_empty() {
+                body.push_str(explanation);
+            }
+            let _ = write!(
+                body,
+                "\n\n项目：{}（{n} 处）\n原文件备份：{}",
+                c.path, c.backup
+            );
+        }
+        if !body.is_empty() {
+            host::notify(NotificationLevel::Info, title, &body);
+        }
+    };
+    report(
+        "MSB3884 · 已调整规则集加载条件",
+        "独立 .NET SDK 不附带 Visual Studio 的 AllRules.ruleset，直接加载可能找不到文件。现在用 dotnet 构建时，仅在项目目录存在该文件或配置了规则集目录时才加载。未加载时不会应用这套规则；如需相同检查，请提供规则集并重新构建。",
+        |r| r.rulesets,
+    );
+    report(
+        "MSB3245 · 已调整 System.Net.Http 引用",
+        "旧项目指定了 System.Net.Http 2.0.0.0，可能与目标 .NET Framework 提供的程序集版本不匹配。已去掉固定版本，改由目标框架解析 System.Net.Http，未添加 NuGet 包。请重新构建；若仍无法解析，请核对目标框架引用程序集是否已安装或还原。",
+        |r| r.http,
+    );
+}
+
 fn apply(project: &Project, changes: &[Change]) -> Result<(), Error> {
     for c in changes {
         c.check_inputs(project)?;
@@ -285,6 +351,7 @@ fn apply(project: &Project, changes: &[Change]) -> Result<(), Error> {
             .check_inputs(project)
             .and_then(|_| project.write_file(&c.path, &c.converted))
         {
+            notify_repairs(&changes[..i]);
             let completed = changes[..i]
                 .iter()
                 .map(|c| c.path.as_str())
@@ -296,6 +363,7 @@ fn apply(project: &Project, changes: &[Change]) -> Result<(), Error> {
             )));
         }
     }
+    notify_repairs(changes);
     Ok(())
 }
 
@@ -384,8 +452,9 @@ impl Plugin for Migration {
             NotificationLevel::Info,
             "项目迁移完成",
             &format!(
-                "已迁移 {} 个，跳过 {skipped} 个。备份：.{id}.bak。请还原依赖并重新构建。",
-                changes.len()
+                "已迁移 {} 个，跳过 {skipped} 个。备份：{}。请还原依赖并重新构建。",
+                changes.len(),
+                backup_names(&changes, id)
             ),
         );
         Ok(None)

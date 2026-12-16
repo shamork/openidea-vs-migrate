@@ -1,6 +1,6 @@
 id = "shamork.vs-migrate"
 name = "Visual Studio Project Migration"
-version = "0.2.4"
+version = "0.2.6"
 description = "对 .csproj 或 .sln/.slnx 中全部或选定的 C# 项目，单独或同时迁移 SDK 格式和 NuGet 包引用，保留目标框架。"
 authors = ["shamork"]
 homepage = "https://github.com/shamork/openidea-vs-migrate"

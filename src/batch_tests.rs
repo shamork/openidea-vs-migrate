@@ -2,6 +2,122 @@ use super::tests::{OLD, PKG};
 use super::*;
 use openidea_plugin::mock::MockHost;
 
+const HTTP2: &str = "System.Net.Http, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL";
+
+#[test]
+fn repair_notifications_follow_written_projects_not_preview() {
+    let h = setup("/project/solutions/Test.sln");
+    let ctx = h.invocation();
+    let rules = "<CodeAnalysisRuleSet>AllRules.ruleset</CodeAnalysisRuleSet>";
+    h.add_file(
+        "A/A.csproj",
+        &OLD.replace(
+            "</PropertyGroup>",
+            &format!("{rules}{rules}</PropertyGroup>"),
+        ),
+    );
+    let http = OLD.replace(
+        "</ItemGroup>",
+        &format!(r#"<Reference Include="{HTTP2}" /></ItemGroup>"#),
+    );
+    h.add_file("B/B.csproj", &sdk::convert(&http).unwrap());
+    for confirm in [false, true] {
+        h.answer_next_prompt(Some(&["all"]));
+        h.answer_next_prompt(if confirm { Some(&[]) } else { None });
+        Migration.run_command("migrate-sdk", &ctx, None).unwrap();
+        if !confirm {
+            assert!(h.notifications().is_empty());
+        }
+    }
+    let messages = h.notifications();
+    let rules = messages
+        .iter()
+        .find(|m| m.title.contains("MSB3884"))
+        .unwrap();
+    assert!(
+        rules.body.contains("AllRules.ruleset")
+            && rules.body.contains("A/A.csproj.migrate-sdk.bak")
+            && rules.body.contains("2 处")
+    );
+    assert!(!rules.body.contains("B/B.csproj"));
+    let http = messages
+        .iter()
+        .find(|m| m.title.contains("MSB3245"))
+        .unwrap();
+    assert!(
+        http.body.contains("System.Net.Http")
+            && http.body.contains("2.0.0.0")
+            && http.body.contains("B/B.csproj.repair-sdk.bak")
+    );
+    assert!(!http.body.contains("A/A.csproj"));
+}
+
+#[test]
+fn sdk_repairs_apply_to_new_and_previously_migrated_projects_once() {
+    let h = setup("/project/A/A.csproj");
+    let p = h.invocation().project().unwrap();
+    let old=OLD.replace("</Project>",&format!(r#"<PropertyGroup Condition="'$(Configuration)'=='Debug'"><CodeAnalysisRuleSet>AllRules.ruleset</CodeAnalysisRuleSet></PropertyGroup><ItemGroup><Reference Include="{HTTP2}" /></ItemGroup></Project>"#));
+    let sdk = sdk::convert(&old).unwrap();
+    h.add_file("A/A.csproj", &old);
+    let first = Change::prepare(&p, "A/A.csproj", "migrate-sdk")
+        .unwrap()
+        .unwrap();
+    assert!(first.converted.contains("Exists('AllRules.ruleset')"));
+    assert!(
+        first
+            .converted
+            .contains(r#"<Reference Include="System.Net.Http" />"#)
+    );
+    h.add_file("A/A.csproj", &sdk);
+    h.add_file("A/A.csproj.migrate-sdk.bak", &old);
+    let repair = Change::prepare(&p, "A/A.csproj", "migrate-sdk")
+        .unwrap()
+        .unwrap();
+    assert_eq!(repair.converted, first.converted);
+    assert!(
+        summary(std::slice::from_ref(&repair), &[], 0, "migrate-sdk").contains(".repair-sdk.bak")
+    );
+    apply(&p, &[repair]).unwrap();
+    assert_eq!(p.read_file("A/A.csproj.migrate-sdk.bak").unwrap(), old);
+    assert_eq!(p.read_file("A/A.csproj.repair-sdk.bak").unwrap(), sdk);
+    assert!(
+        Change::prepare(&p, "A/A.csproj", "migrate-sdk")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn keep_custom_rules_explicit_assemblies_and_package_only_inputs() {
+    let h = setup("/project/A/A.csproj");
+    let p = h.invocation().project().unwrap();
+    let xml=OLD.replace("</Project>",&format!(r#"<PropertyGroup><CodeAnalysisRuleSet>custom.ruleset</CodeAnalysisRuleSet><CodeAnalysisRuleSet Condition="Exists('x')">AllRules.ruleset</CodeAnalysisRuleSet></PropertyGroup><ItemGroup><Reference Include="{HTTP2}"><HintPath>lib\Http.dll</HintPath></Reference><Reference Include="{HTTP2}"><SpecificVersion>True</SpecificVersion></Reference></ItemGroup></Project>"#));
+    h.add_file("A/A.csproj", &xml);
+    let sdk = Change::prepare(&p, "A/A.csproj", "migrate-sdk")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sdk.converted, sdk::convert(&xml).unwrap());
+    let older = xml
+        .replace("v4.6.2", "v4.0")
+        .replace("<HintPath>lib\\Http.dll</HintPath>", "");
+    h.add_file("A/A.csproj", &older);
+    assert_eq!(
+        Change::prepare(&p, "A/A.csproj", "migrate-sdk")
+            .unwrap()
+            .unwrap()
+            .converted,
+        sdk::convert(&older).unwrap()
+    );
+    h.add_file("A/A.csproj", &older.replace("v4.0", "v4.6.1"));
+    assert!(
+        Change::prepare(&p, "A/A.csproj", "migrate-packages")
+            .unwrap()
+            .unwrap()
+            .converted
+            .contains(HTTP2)
+    );
+}
+
 #[test]
 fn summary_distinguishes_actual_work_from_blocked_and_unchanged_projects() {
     let h = setup("/project/solutions/Test.sln");
